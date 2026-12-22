@@ -1,888 +1,221 @@
-document.addEventListener('DOMContentLoaded', () => {
-    const copyBtn = document.getElementById('copy-btn');
-    const addressInput = document.getElementById('doge-address');
-    const toast = document.getElementById('toast');
-    const balanceDisplay = document.getElementById('balance-display');
-    const statusDot = document.getElementById('status-dot');
-    const statusText = document.getElementById('status-text');
-    const lastSyncEl = document.getElementById('last-sync');
-    const txList = document.getElementById('tx-list');
-    const totalBurnedEl = document.getElementById('total-burned');
-    const totalTxsEl = document.getElementById('total-txs');
-    const largestBurnEl = document.getElementById('largest-burn');
+"use strict";
+const el = (id) => document.getElementById(id);
+const address = el("destination").textContent.trim();
+const format = (n, digits = 0) =>
+    n.toLocaleString("en-US", { maximumFractionDigits: digits });
+const dollars = (n) => (n > 0 && n < 0.01 ? "< $0.01" : "$" + format(n, 2));
+const supplyAt = (time) =>
+    142400000000 + ((time - Date.UTC(2024, 0, 1)) / 60000) * 10000;
+let price,
+    balance,
+    busy = false;
 
-    const DEAD_ADDRESS = "DDogepartyxxxxxxxxxxxxxxxxxxw1dfzr";
-    let lastKnownBalance = 0;
-    let knownTxHashes = new Set();
-    let isFirstLoad = true;
-    let dogePrice = 0;
-    let isFetching = false;
-    let currentDogeSupply = 144600000000; // estimated fallback supply
-
-    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-    let prefersReducedMotion = reducedMotionQuery.matches;
-
-    let starfieldAnimating = false;
-    let blackholeAnimating = false;
-
-    // Reduced-motion change handler is registered later (after canvas contexts exist).
-
-    // Mouse Interaction
-    let mouseX = window.innerWidth / 2;
-    let mouseY = window.innerHeight / 2;
-    document.addEventListener('mousemove', (e) => {
-        mouseX = e.clientX;
-        mouseY = e.clientY;
+function calculate() {
+    const amount = el("amount").valueAsNumber;
+    const valid =
+        Number.isFinite(amount) &&
+        amount >= 0 &&
+        !el("amount").validity.stepMismatch;
+    el("value").textContent = valid && price ? dollars(amount * price) : "—";
+    el("percent").textContent = valid
+        ? format((amount / supplyAt(Date.now())) * 100, 14) + "%"
+        : "—";
+    el("multiple").textContent =
+        valid && balance ? format(1 + amount / balance, 12) + "×" : "—";
+}
+el("amount").oninput = calculate;
+function updatePrice() {
+    el("usd").textContent =
+        price && balance != null
+            ? "≈ " + dollars(price * balance) + " USD · CoinGecko"
+            : "USD estimate unavailable";
+    calculate();
+}
+function render({ data, time }, cached) {
+    if (
+        data.address !== address ||
+        !Number.isFinite(data.balance) ||
+        data.balance < 0 ||
+        !Number.isInteger(data.n_tx) ||
+        !Number.isFinite(time)
+    )
+        throw Error("Invalid address data");
+    balance = data.balance / 1e8;
+    const supply = supplyAt(time);
+    el("balance").textContent = format(balance, 2);
+    el("count").textContent = format(data.n_tx);
+    el("share").textContent = format((balance / supply) * 100, 4) + "%";
+    el("supply").textContent =
+        "Est. " + format(supply / 1e9, 2) + "B DOGE in total";
+    el("status").className = cached ? "" : "ok";
+    el("status").textContent =
+        (cached ? "Snapshot · " : "Updated · ") +
+        new Date(time).toLocaleString("en-US", {
+            dateStyle: "medium",
+            timeStyle: "short",
+        }) +
+        " · BlockCypher";
+    updatePrice();
+    const rows = [];
+    const amounts = [];
+    for (const tx of Array.isArray(data.txrefs) ? data.txrefs : []) {
+        if (
+            !tx ||
+            tx.tx_input_n !== -1 ||
+            !Number.isFinite(tx.value) ||
+            !Number.isFinite(Date.parse(tx.confirmed)) ||
+            !/^[a-f0-9]{64}$/i.test(tx.tx_hash)
+        )
+            continue;
+        const amount = tx.value / 1e8;
+        amounts.push(amount);
+        const row = document.createElement("div"),
+            link = document.createElement("a"),
+            date = document.createElement("time"),
+            value = document.createElement("b");
+        row.className = "row";
+        link.href = "https://dogechain.info/tx/" + tx.tx_hash;
+        link.textContent =
+            tx.tx_hash.slice(0, 7) + "…" + tx.tx_hash.slice(-5) + " ↗";
+        date.dateTime = tx.confirmed;
+        date.textContent = new Date(tx.confirmed).toLocaleString("en-US", {
+            dateStyle: "medium",
+            timeStyle: "short",
+        });
+        value.textContent = format(amount, 8) + " DOGE";
+        row.append(link, date, value);
+        rows.push(row);
+    }
+    el("list").replaceChildren(...rows);
+    if (!rows.length)
+        el("list").textContent = "No confirmed transfers to display.";
+    el("largest").textContent = rows.length
+        ? "Largest of the " +
+          rows.length +
+          " outputs shown · " +
+          format(Math.max(...amounts), 8) +
+          " DOGE"
+        : "";
+}
+async function get(url) {
+    const res = await fetch(url, {
+        signal: AbortSignal.timeout(9000),
+        cache: "no-store",
     });
-
-    // ═══════════════════════════════════════════════════════════════
-    // AUDIO ENGINE (Oscillators)
-    // ═══════════════════════════════════════════════════════════════
-    const audioBtn = document.getElementById('audio-btn');
-    const audioText = document.getElementById('audio-text');
-    let audioCtx = null;
-    let droneOsc = null;
-    let droneGain = null;
-    let isMuted = true;
-
-    async function initAudio() {
-        if (!audioCtx) {
-            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        if (audioCtx.state === 'suspended') {
-            await audioCtx.resume();
-        }
-
-        if (!droneOsc) {
-            // Create a deep "Space Drone"
-            droneOsc = audioCtx.createOscillator();
-            droneOsc.type = 'sine'; // deeply sinusoidal
-            droneOsc.frequency.setValueAtTime(55, audioCtx.currentTime); // Low A
-
-            // Add some "wobble" (LFO)
-            const lfo = audioCtx.createOscillator();
-            lfo.type = 'sine';
-            lfo.frequency.setValueAtTime(0.1, audioCtx.currentTime); // Very slow wobble
-
-            const lfoGain = audioCtx.createGain();
-            lfoGain.gain.setValueAtTime(2, audioCtx.currentTime);
-
-            lfo.connect(lfoGain);
-            lfoGain.connect(droneOsc.frequency);
-            lfo.start();
-
-            droneGain = audioCtx.createGain();
-            droneGain.gain.setValueAtTime(0, audioCtx.currentTime); // Start silent
-
-            droneOsc.connect(droneGain);
-            droneGain.connect(audioCtx.destination);
-            droneOsc.start();
-        }
-    }
-
-    function toggleAudio() {
-        if (isMuted) {
-            initAudio().then(() => {
-                // Fade In
-                droneGain.gain.linearRampToValueAtTime(0.15, audioCtx.currentTime + 2);
-                audioText.innerText = "Sound On";
-                document.querySelector('.audio-icon').innerText = "🔊";
-                audioBtn.classList.add('active');
-                isMuted = false;
-            });
-        } else {
-            // Fade Out
-            if (droneGain) {
-                droneGain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 1);
-            }
-            audioText.innerText = "Sound Off";
-            document.querySelector('.audio-icon').innerText = "🔇";
-            audioBtn.classList.remove('active');
-            isMuted = true;
-        }
-    }
-
-    function playBurnSound() {
-        if (isMuted || !audioCtx) return;
-
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-
-        osc.type = 'triangle';
-        // Pitch drop effect
-        osc.frequency.setValueAtTime(800, audioCtx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 1);
-
-        gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 1);
-
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-
-        osc.start();
-        osc.stop(audioCtx.currentTime + 1.2);
-    }
-
-    audioBtn.addEventListener('click', toggleAudio);
-
-    // ═══════════════════════════════════════════════════════════════
-    // STARFIELD BACKGROUND
-    // ═══════════════════════════════════════════════════════════════
-    const starfieldCanvas = document.getElementById('starfield');
-    const starfieldCtx = starfieldCanvas.getContext('2d');
-    let stars = [];
-
-    function initStarfield() {
-        const dpr = window.devicePixelRatio || 1;
-        starfieldCanvas.width = window.innerWidth * dpr;
-        starfieldCanvas.height = window.innerHeight * dpr;
-        starfieldCanvas.style.width = window.innerWidth + 'px';
-        starfieldCanvas.style.height = window.innerHeight + 'px';
-        starfieldCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        stars = [];
-        const numStars = Math.floor((window.innerWidth * window.innerHeight) / 8000);
-
-        for (let i = 0; i < numStars; i++) {
-            stars.push({
-                x: Math.random() * window.innerWidth,
-                y: Math.random() * window.innerHeight,
-                radius: Math.random() * 1.5,
-                opacity: Math.random() * 0.8 + 0.2,
-                twinkleSpeed: Math.random() * 0.02 + 0.005,
-                speed: Math.random() * 0.5 + 0.1 // Movement speed
-            });
-        }
-    }
-
-    function animateStarfield() {
-        if (prefersReducedMotion) {
-            starfieldAnimating = false;
-            return;
-        }
-        starfieldCtx.fillStyle = '#050505';
-        starfieldCtx.fillRect(0, 0, window.innerWidth, window.innerHeight); // Use logical size for rect
-
-        stars.forEach(star => {
-            star.opacity += star.twinkleSpeed;
-            if (star.opacity > 1 || star.opacity < 0.2) {
-                star.twinkleSpeed *= -1;
-            }
-
-            // Gravity Pull Effect - Optimized Math
-            const centerX = window.innerWidth / 2;
-            const centerY = window.innerHeight / 2;
-            const dx = star.x - centerX;
-            const dy = star.y - centerY;
-
-            // Apply gravity
-            star.x -= dx * 0.002 * star.speed;
-            star.y -= dy * 0.002 * star.speed;
-
-            // Reset if too close to center - Squared distance check
-            // 50^2 = 2500
-            if (dx * dx + dy * dy < 2500) {
-                star.x = Math.random() * window.innerWidth;
-                star.y = Math.random() * window.innerHeight;
-                star.opacity = 0;
-            }
-
-            starfieldCtx.beginPath();
-            starfieldCtx.arc(star.x, star.y, star.radius, 0, Math.PI * 2);
-            starfieldCtx.fillStyle = `rgba(255, 255, 255, ${star.opacity})`;
-            starfieldCtx.fill();
-        });
-
-        requestAnimationFrame(animateStarfield);
-    }
-
-    function startStarfield() {
-        if (prefersReducedMotion || starfieldAnimating) return;
-        starfieldAnimating = true;
-        requestAnimationFrame(animateStarfield);
-    }
-
-    function renderStaticStarfield() {
-        starfieldCtx.fillStyle = '#050505';
-        starfieldCtx.fillRect(0, 0, window.innerWidth, window.innerHeight);
-
-        stars.forEach(star => {
-            starfieldCtx.beginPath();
-            starfieldCtx.arc(star.x, star.y, star.radius, 0, Math.PI * 2);
-            starfieldCtx.fillStyle = `rgba(255, 255, 255, ${star.opacity})`;
-            starfieldCtx.fill();
-        });
-    }
-
-    initStarfield();
-    if (prefersReducedMotion) {
-        renderStaticStarfield();
-    } else {
-        startStarfield();
-    }
-    window.addEventListener('resize', () => {
-        initStarfield();
-        if (prefersReducedMotion) {
-            renderStaticStarfield();
-        }
-    });
-
-    // ═══════════════════════════════════════════════════════════════
-    // BLACK HOLE PARTICLE ABSORPTION
-    // ═══════════════════════════════════════════════════════════════
-    const bhCanvas = document.getElementById('blackhole-canvas');
-    const bhCtx = bhCanvas.getContext('2d');
-    let particles = [];
-
-    function initBlackhole() {
-        const dpr = window.devicePixelRatio || 1;
-        // Logical Size is fixed at 400x400 for CSS
-        bhCanvas.width = 400 * dpr;
-        bhCanvas.height = 400 * dpr;
-        bhCanvas.style.width = '400px';
-        bhCanvas.style.height = '400px';
-        bhCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-
-    function createParticle() {
-        const angle = Math.random() * Math.PI * 2;
-        const distance = 180 + Math.random() * 50;
-        const startX = 200 + Math.cos(angle) * distance;
-        const startY = 200 + Math.sin(angle) * distance;
-        return {
-            x: startX,
-            y: startY,
-            px: startX, // previous X for motion-blur vector line
-            py: startY, // previous Y for motion-blur vector line
-            angle: angle,
-            distance: distance,
-            speed: 0.4 + Math.random() * 0.6,
-            size: 0.8 + Math.random() * 1.8
-        };
-    }
-
-    function animateBlackhole() {
-        if (prefersReducedMotion) {
-            blackholeAnimating = false;
-            return;
-        }
-        bhCtx.clearRect(0, 0, 400, 400);
-
-        bhCtx.globalCompositeOperation = 'screen';
-
-        if (particles.length < 180 && Math.random() > 0.6) {
-            particles.push(createParticle());
-        }
-
-        const rect = bhCanvas.getBoundingClientRect();
-        const labelX = (mouseX - rect.left) * (400 / rect.width);
-        const labelY = (mouseY - rect.top) * (400 / rect.height);
-
-        for (let i = particles.length - 1; i >= 0; i--) {
-            const p = particles[i];
-
-            p.px = p.x;
-            p.py = p.y;
-
-            p.distance -= p.speed;
-            p.angle += (0.022 + (200 - p.distance) * 0.00035);
-
-            const dx = p.x - labelX;
-            const dy = p.y - labelY;
-            const distSq = dx * dx + dy * dy;
-
-            if (distSq < 10000) {
-                const dist = Math.sqrt(distSq);
-                const force = (100 - dist) / 450;
-                p.angle += force;
-            }
-
-            p.x = 200 + Math.cos(p.angle) * p.distance;
-            p.y = 200 + Math.sin(p.angle) * p.distance;
-
-            if (p.distance < 30) {
-                particles.splice(i, 1);
-                continue;
-            }
-
-            const opacity = Math.min(1, (p.distance - 30) / 100);
-
-            // Dynamic color shift: Outer orange-red (cooling) -> inner cyan-white (hot/supercharged)
-            let r, g, b;
-            if (p.distance < 75) {
-                // Inner region: hot cyan/white glow
-                const t = (p.distance - 30) / 45; // 0 to 1
-                r = Math.floor(60 + t * 195);
-                g = Math.floor(220 + t * 35);
-                b = 255;
-            } else {
-                // Outer region: solar gold/orange
-                const t = Math.min(1, (p.distance - 75) / 150); // 0 to 1
-                r = 255;
-                g = Math.floor(210 - t * 110);
-                b = Math.floor(60 - t * 60);
-            }
-
-            bhCtx.beginPath();
-            // Draw vector line (motion blur trail) proportional to distance/velocity
-            bhCtx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${opacity})`;
-            bhCtx.lineWidth = p.size * (p.distance / 200) * 1.5;
-            bhCtx.lineCap = 'round';
-            bhCtx.moveTo(p.px, p.py);
-            bhCtx.lineTo(p.x, p.y);
-            bhCtx.stroke();
-        }
-
-        bhCtx.globalCompositeOperation = 'source-over';
-
-        requestAnimationFrame(animateBlackhole);
-    }
-
-    function startBlackhole() {
-        if (prefersReducedMotion || blackholeAnimating) return;
-        blackholeAnimating = true;
-        requestAnimationFrame(animateBlackhole);
-    }
-
-    initBlackhole();
-    if (!prefersReducedMotion) {
-        startBlackhole();
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // CELEBRATION PARTICLES (BIG BANG)
-    // ═══════════════════════════════════════════════════════════════
-    const celebCanvas = document.getElementById('celebration-canvas');
-    const celebCtx = celebCanvas.getContext('2d');
-    let celebParticles = [];
-
-    function initCelebration() {
-        const dpr = window.devicePixelRatio || 1;
-        celebCanvas.width = window.innerWidth * dpr;
-        celebCanvas.height = window.innerHeight * dpr;
-        celebCanvas.style.width = window.innerWidth + 'px';
-        celebCanvas.style.height = window.innerHeight + 'px';
-        celebCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-
-    function triggerCelebration() {
-        if (prefersReducedMotion) return;
-        const centerX = window.innerWidth / 2;
-        const centerY = window.innerHeight / 2; // Center of screen/blackhole
-
-        for (let i = 0; i < 150; i++) {
-            const angle = Math.random() * Math.PI * 2;
-            // Exponential speed distribution for explosion feel
-            const speed = Math.pow(Math.random(), 3) * 20 + 2;
-
-            celebParticles.push({
-                x: centerX,
-                y: centerY,
-                vx: Math.cos(angle) * speed,
-                vy: Math.sin(angle) * speed,
-                size: 2 + Math.random() * 4,
-                color: ['#ffd700', '#ff00c1', '#00fff9', '#ffffff'][Math.floor(Math.random() * 4)],
-                life: 1.0,
-                decay: 0.01 + Math.random() * 0.02,
-                friction: 0.96 // Air resistance
-            });
-        }
-    }
-
-    function animateCelebration() {
-        if (prefersReducedMotion) return;
-        celebCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-
-        // Optimization: Lighter blend mode for explosion effect
-        celebCtx.globalCompositeOperation = 'lighter';
-
-        // Optimization: Reverse loop + splice for efficiency
-        for (let i = celebParticles.length - 1; i >= 0; i--) {
-            const p = celebParticles[i];
-
-            p.x += p.vx;
-            p.y += p.vy;
-
-            // Physics
-            p.vx *= p.friction;
-            p.vy *= p.friction;
-            p.life -= p.decay;
-
-            if (p.life <= 0) {
-                celebParticles.splice(i, 1);
-                continue;
-            }
-
-            celebCtx.beginPath();
-            celebCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-            celebCtx.fillStyle = p.color;
-            celebCtx.globalAlpha = p.life;
-            celebCtx.fill();
-        }
-
-        // Reset blend mode
-        celebCtx.globalCompositeOperation = 'source-over';
-        celebCtx.globalAlpha = 1;
-
-        if (celebParticles.length > 0) {
-            requestAnimationFrame(animateCelebration);
-        } else {
-            celebCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        }
-    }
-
-    initCelebration();
-    window.addEventListener('resize', initCelebration);
-
-    // Register prefers-reduced-motion change handler now that canvases exist.
-    const onReducedMotionChange = (e) => {
-        prefersReducedMotion = !!e.matches;
-
-        if (prefersReducedMotion) {
-            initStarfield();
-            renderStaticStarfield();
-            bhCtx.clearRect(0, 0, 400, 400);
-            celebCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        } else {
-            initStarfield();
-            startStarfield();
-            initBlackhole();
-            startBlackhole();
-        }
-    };
-
-    if (typeof reducedMotionQuery.addEventListener === 'function') {
-        reducedMotionQuery.addEventListener('change', onReducedMotionChange);
-    } else if (typeof reducedMotionQuery.addListener === 'function') {
-        reducedMotionQuery.addListener(onReducedMotionChange);
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // COPY FUNCTIONALITY
-    // ═══════════════════════════════════════════════════════════════
-    const qrBtn = document.getElementById('qr-btn');
-    const qrContainer = document.getElementById('qr-container');
-
-    function copyToClipboard() {
-        addressInput.select();
-        addressInput.setSelectionRange(0, 99999);
-
-        navigator.clipboard.writeText(addressInput.value).then(() => {
-            showToast();
-        }).catch(err => {
-            try {
-                document.execCommand('copy');
-                showToast();
-            } catch (e) {
-                console.error('Copy failed', e);
-            }
-        });
-    }
-
-    function showToast() {
-        toast.classList.add('show');
-        setTimeout(() => {
-            toast.classList.remove('show');
-        }, 2000);
-    }
-
-    function toggleQR() {
-        if (qrContainer.style.display === 'none') {
-            qrContainer.style.display = 'block';
-            qrBtn.innerText = 'Hide QR Code';
-        } else {
-            qrContainer.style.display = 'none';
-            qrBtn.innerText = 'Show QR Code';
-        }
-    }
-
-    copyBtn.addEventListener('click', copyToClipboard);
-    addressInput.addEventListener('click', copyToClipboard);
-    qrBtn.addEventListener('click', toggleQR);
-
-    // ═══════════════════════════════════════════════════════════════
-    // API DATA FETCHING
-    // ═══════════════════════════════════════════════════════════════
-    const CACHE_KEY = 'dark20_doge_balance';
-    const TX_CACHE_KEY = 'dark20_doge_txs';
-
-    function setLastSyncLabel(date, sourceLabel = 'Network') {
-        if (!lastSyncEl) return;
-        if (!(date instanceof Date) || isNaN(date.getTime())) {
-            lastSyncEl.innerText = 'Last sync: —';
-            return;
-        }
-
-        const time = date.toLocaleTimeString('en-US', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit'
-        });
-        lastSyncEl.innerText = `Last sync: ${time} (${sourceLabel})`;
-    }
-
-    function renderCachedTransactions(cached) {
-        if (!Array.isArray(cached) || cached.length === 0) return;
-
-        let html = '';
-        cached.forEach(tx => {
-            if (!tx || typeof tx.tx_hash !== 'string') return;
-            const amount = (Number(tx.value) / 100000000).toLocaleString('en-US', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 4
-            });
-            const confirmed = tx.confirmed ? new Date(tx.confirmed) : null;
-            const time = confirmed && !isNaN(confirmed.getTime()) ? timeAgo(confirmed) : '—';
-            const hashShort = tx.tx_hash.substring(0, 8) + '...' + tx.tx_hash.substring(tx.tx_hash.length - 6);
-
-            knownTxHashes.add(tx.tx_hash);
-            html += `
-                <div class="tx-item">
-                    <div>
-                        <span class="tx-amount">${amount} DOGE</span>
-                        <span class="tx-message"> entered the void</span>
-                        <div class="tx-hash">
-                            <a href="https://dogechain.info/tx/${tx.tx_hash}" target="_blank" rel="noopener">${hashShort}</a>
-                        </div>
-                    </div>
-                    <span class="tx-time">${time}</span>
-                </div>
-            `;
-        });
-
-        if (html.trim().length > 0) {
-            txList.innerHTML = html;
-        }
-    }
-
-    // Load Cache Immediately
-    const cachedBalance = localStorage.getItem(CACHE_KEY);
-    if (cachedBalance) {
-        const b = parseFloat(cachedBalance);
-        if (!isNaN(b)) {
-            lastKnownBalance = b;
-            const formatted = b.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-            balanceDisplay.innerText = `${formatted} DOGE`;
-            totalBurnedEl.innerText = `${formatted}`;
-            statusText.innerText = "Synchronizing Node...";
-            setLastSyncLabel(new Date(), 'Cache');
-        }
-    }
-
-    // Render cached transmissions immediately (v0.0.3)
-    const cachedTxs = localStorage.getItem(TX_CACHE_KEY);
-    if (cachedTxs) {
+    if (!res.ok) throw Error("Request failed");
+    return res.json();
+}
+let latest;
+async function refresh() {
+    if (busy) return;
+    busy = el("refresh").disabled = true;
+    el("refresh").textContent = "Updating…";
+    const quote = get(
+        "https://api.coingecko.com/api/v3/simple/price?ids=dogecoin&vs_currencies=usd",
+    )
+        .then((data) => data.dogecoin.usd)
+        .catch(() => null);
+    try {
+        const data = await get(
+            "https://api.blockcypher.com/v1/doge/main/addrs/" +
+                address +
+                "?limit=10",
+        );
+        const next = { data, time: Date.now() };
+        render(next, false);
+        latest = next;
         try {
-            const parsed = JSON.parse(cachedTxs);
-            if (parsed && Array.isArray(parsed.txs)) {
-                renderCachedTransactions(parsed.txs);
-                if (typeof parsed.ts === 'number' && isFinite(parsed.ts)) {
-                    setLastSyncLabel(new Date(parsed.ts), 'Cache');
+            localStorage.setItem("dark20-v2", JSON.stringify(next));
+        } catch {}
+    } catch {
+        if (latest) render(latest, true);
+        else {
+            el("status").textContent = "Network data unavailable";
+            el("list").textContent = "Transfers unavailable. Try refreshing.";
+        }
+    }
+    const usd = await quote;
+    price = Number.isFinite(usd) && usd > 0 ? usd : null;
+    updatePrice();
+    busy = el("refresh").disabled = false;
+    el("refresh").textContent = "Refresh ↻";
+}
+async function start() {
+    try {
+        const saved = JSON.parse(localStorage.getItem("dark20-v2"));
+        if (saved) {
+            render(saved, true);
+            latest = saved;
+        }
+    } catch {}
+    if (!latest)
+        get("snapshot.json")
+            .then((snapshot) => {
+                if (!latest) {
+                    render(snapshot, true);
+                    latest = snapshot;
                 }
-            }
-        } catch (_) {
-            // ignore corrupt cache
-        }
+            })
+            .catch(() => {});
+    calculate();
+    el("refresh").onclick = refresh;
+    refresh();
+    setInterval(() => {
+        if (!document.hidden) refresh();
+    }, 120000);
+}
+start();
+el("copy").onclick = async () => {
+    try {
+        await navigator.clipboard.writeText(address);
+        el("notice").textContent = "Address copied";
+    } catch {
+        const range = document.createRange();
+        range.selectNodeContents(el("destination"));
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        el("notice").textContent = "Copy the selected address manually.";
     }
-
-    async function fetchAddressData() {
-        if (isFetching) return;
-        isFetching = true;
-
-        // Fetch Price First (independent)
-        fetchDogePrice();
-
-        try {
-            // Using BlockCypher for detailed data
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-            const response = await fetch(
-                `https://api.blockcypher.com/v1/doge/main/addrs/${DEAD_ADDRESS}?limit=10`,
-                { signal: controller.signal }
-            );
-            clearTimeout(timeoutId);
-
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-            const data = await response.json();
-
-            // Update balance
-            const balance = data.final_balance / 100000000;
-            updateBalance(balance);
-
-            // Update stats
-            updateStats(data);
-
-            // Update transaction history
-            if (data.txrefs) {
-                updateTransactions(data.txrefs);
-            }
-
-            setLastSyncLabel(new Date(), 'Network');
-
-        } catch (e) {
-            console.warn("Primary API failed, trying fallback:", e);
-            // Fallback to Chain.so
-            try {
-                const response = await fetch(`https://chain.so/api/v2/get_address_balance/DOGE/${DEAD_ADDRESS}`);
-                const data = await response.json();
-                const balance = parseFloat(data.data.confirmed_balance);
-                updateBalance(balance);
-                setLastSyncLabel(new Date(), 'Fallback');
-            } catch (e2) {
-                console.warn("All APIs failed:", e2);
-                if (!statusDot.classList.contains('live')) {
-                    statusText.innerText = "Network Error (Retrying...)";
-                }
-            }
-        } finally {
-            isFetching = false;
-        }
-    }
-
-    function updateBalance(balance) {
-        const formatted = balance.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-
-        // Check for new burn
-        if (lastKnownBalance > 0 && balance > lastKnownBalance) {
-            const diff = balance - lastKnownBalance;
-            console.log(`New burn detected! +${diff} DOGE`);
-
-            // Trigger celebration
-            playBurnSound();
-            triggerCelebration();
-            animateCelebration();
-
-            // Animate balance
-            balanceDisplay.classList.add('new-burn');
-            setTimeout(() => balanceDisplay.classList.remove('new-burn'), 1000);
-
-            // Animate stats
-            totalBurnedEl.classList.add('animating');
-            setTimeout(() => totalBurnedEl.classList.remove('animating'), 500);
-        }
-
-        lastKnownBalance = balance;
-        balanceDisplay.innerText = `${formatted} DOGE`;
-        totalBurnedEl.innerText = `${formatted}`;
-
-        updateUsdValue(balance);
-
-        // Update Supply Stats
-        updateSupplyStats(balance);
-
-        statusDot.classList.add('live');
-        statusText.innerText = "Live Network Data";
-
-        localStorage.setItem(CACHE_KEY, balance);
-    }
-
-    function updateStats(data) {
-        // Total transactions
-        const txCount = data.n_tx || 0;
-        totalTxsEl.innerText = txCount.toLocaleString();
-
-        // Find largest burn from available txrefs
-        if (data.txrefs && data.txrefs.length > 0) {
-            const received = data.txrefs.filter(tx => tx.tx_input_n === -1);
-            if (received.length > 0) {
-                const largest = Math.max(...received.map(tx => tx.value));
-                const largestFormatted = (largest / 100000000).toLocaleString('en-US', {
-                    minimumFractionDigits: 0,
-                    maximumFractionDigits: 2
-                });
-                largestBurnEl.innerText = `${largestFormatted} DOGE`;
+};
+el("qr").onclick = () => {
+    const img = el("image");
+    img.hidden = !img.hidden;
+    el("qr").setAttribute("aria-expanded", String(!img.hidden));
+    el("qr").textContent = img.hidden ? "Show QR" : "Hide QR";
+};
+let context,
+    gain,
+    playing = false;
+el("sound").onclick = async () => {
+    const button = el("sound");
+    button.disabled = true;
+    try {
+        if (!context) {
+            context = new AudioContext();
+            gain = context.createGain();
+            gain.gain.value = 0;
+            gain.connect(context.destination);
+            for (const frequency of [55, 82.4, 110.2]) {
+                const tone = context.createOscillator();
+                tone.frequency.value = frequency;
+                tone.connect(gain);
+                tone.start();
             }
         }
+        await context.resume();
+        playing = !playing;
+        gain.gain.setTargetAtTime(
+            playing ? 0.035 : 0,
+            context.currentTime,
+            0.18,
+        );
+        button.setAttribute("aria-pressed", String(playing));
+        button.querySelector("span").textContent = playing
+            ? "Sound on"
+            : "Sound off";
+        button.disabled = false;
+    } catch {
+        button.querySelector("span").textContent = "Audio unavailable";
     }
-
-    function updateTransactions(txrefs) {
-        // Filter to only received transactions
-        const received = txrefs.filter(tx => tx.tx_input_n === -1);
-        if (received.length === 0) return;
-
-        let html = '';
-        let newTxFound = false;
-
-        // First pass: identify which hashes are new
-        const incomingHashes = new Set(received.map(tx => tx.tx_hash));
-
-        // If it's not the first load, check if we have unseen hashes
-        if (!isFirstLoad) {
-            for (let hash of incomingHashes) {
-                if (!knownTxHashes.has(hash)) {
-                    newTxFound = true;
-                    break;
-                }
-            }
-        }
-
-        // Update known hashes
-        // We add them all now so the display loop knows they are "known"
-        // But for the "new-tx" class, we only apply it if !isFirstLoad
-
-        received.forEach((tx, index) => {
-            const dogeValue = tx.value / 100000000;
-            const amount = dogeValue.toLocaleString('en-US', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 4
-            });
-            const time = timeAgo(new Date(tx.confirmed));
-            const hashShort = tx.tx_hash.substring(0, 8) + '...' + tx.tx_hash.substring(tx.tx_hash.length - 6);
-
-            const isNew = !knownTxHashes.has(tx.tx_hash) && !isFirstLoad;
-            knownTxHashes.add(tx.tx_hash);
-
-            let tierClass = '';
-            if (dogeValue >= 100000) {
-                tierClass = 'mega-burn';
-            } else if (dogeValue >= 1000) {
-                tierClass = 'whale-burn';
-            }
-
-            html += `
-                <div class="tx-item ${isNew ? 'new-tx' : ''} ${tierClass}">
-                    <div>
-                        <span class="tx-amount">${amount} DOGE</span>
-                        <span class="tx-message"> entered the void</span>
-                        <div class="tx-hash">
-                            <a href="https://dogechain.info/tx/${tx.tx_hash}" target="_blank" rel="noopener">${hashShort}</a>
-                        </div>
-                    </div>
-                    <span class="tx-time">${time}</span>
-                </div>
-            `;
-        });
-
-        txList.innerHTML = html;
-
-        // Persist recent received txs for next load (v0.0.3)
-        try {
-            const toCache = received.slice(0, 10).map(tx => ({
-                tx_hash: tx.tx_hash,
-                value: tx.value,
-                confirmed: tx.confirmed
-            }));
-            localStorage.setItem(TX_CACHE_KEY, JSON.stringify({
-                ts: Date.now(),
-                txs: toCache
-            }));
-        } catch (_) {
-            // ignore storage errors
-        }
-
-        // Trigger celebration only if new tx found AND not first load
-        if (newTxFound && !isFirstLoad) {
-            triggerCelebration();
-            animateCelebration();
-        }
-
-        isFirstLoad = false;
-    }
-
-    function timeAgo(date) {
-        const seconds = Math.floor((new Date() - date) / 1000);
-
-        if (seconds < 60) return 'just now';
-        if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
-        if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
-        if (seconds < 2592000) return Math.floor(seconds / 86400) + 'd ago';
-        if (seconds < 31536000) return Math.floor(seconds / 2592000) + 'mo ago';
-        return Math.floor(seconds / 31536000) + 'y ago';
-    }
-
-    async function fetchDogePrice() {
-        try {
-            const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=dogecoin&vs_currencies=usd');
-            const data = await res.json();
-            if (data.dogecoin && data.dogecoin.usd) {
-                dogePrice = data.dogecoin.usd;
-                if (lastKnownBalance > 0) {
-                    updateUsdValue(lastKnownBalance);
-                }
-                updateCalculator();
-            }
-        } catch (e) {
-            console.warn("Failed to fetch price:", e);
-        }
-    }
-
-    function updateUsdValue(balance) {
-        if (dogePrice > 0) {
-            const val = balance * dogePrice;
-            const formatted = val.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
-            document.getElementById('total-value-usd').innerText = `${formatted} Lost`;
-        }
-    }
-
-    function updateSupplyStats(burnedAmount) {
-        // Estimate DOGE Supply
-        // 2024 Base: ~143B. Increases ~5B/year (~10k per minute)
-        const now = new Date();
-        const baseDate = new Date('2024-01-01T00:00:00Z');
-        const secondsSinceBase = (now - baseDate) / 1000;
-        const coinsPerSecond = 10000 / 60; // 10k per block (1 min)
-        const baseSupply = 142400000000;
-
-        currentDogeSupply = baseSupply + (secondsSinceBase * coinsPerSecond);
-
-        const percent = (burnedAmount / currentDogeSupply) * 100;
-
-        // Update DOM
-        document.getElementById('supply-percent').innerText = percent.toFixed(8) + '%';
-        document.getElementById('progress-fill').style.width = percent + '%';
-
-        document.getElementById('supply-burned').innerText = (burnedAmount / 1000000000).toFixed(4) + 'B Burned';
-        document.getElementById('supply-total').innerText = 'Total: ' + (currentDogeSupply / 1000000000).toFixed(2) + 'B';
-
-        updateCalculator();
-    }
-
-    // Initial fetch
-    fetchAddressData();
-
-    // Poll every 30 seconds (non-overlapping)
-    async function pollLoop() {
-        await fetchAddressData();
-        setTimeout(pollLoop, 30000);
-    }
-    setTimeout(pollLoop, 30000);
-
-    // ═══════════════════════════════════════════════════════════════
-    // INTERACTIVE BURN CALCULATOR
-    // ═══════════════════════════════════════════════════════════════
-    const calcInput = document.getElementById('calc-amount');
-    const calcPctEl = document.getElementById('calc-pct');
-    const calcUsdEl = document.getElementById('calc-usd');
-    const calcWarpEl = document.getElementById('calc-warp');
-
-    function updateCalculator() {
-        if (!calcInput || !calcPctEl || !calcUsdEl || !calcWarpEl) return;
-        const amount = parseFloat(calcInput.value) || 0;
-        
-        // Supply reduction %
-        const supply = currentDogeSupply || 144600000000;
-        const pct = (amount / supply) * 100;
-        calcPctEl.innerText = pct.toFixed(8) + '%';
-
-        // USD value
-        if (dogePrice > 0) {
-            calcUsdEl.innerText = (amount * dogePrice).toLocaleString('en-US', {
-                style: 'currency',
-                currency: 'USD'
-            });
-        } else {
-            calcUsdEl.innerText = '$' + (amount * 0.15).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' (est.)';
-        }
-
-        // Singularity expansion warp factor (mock physics)
-        const totalBurned = lastKnownBalance || 100000000;
-        const expansion = 1 + (amount / totalBurned);
-        calcWarpEl.innerText = expansion.toFixed(7) + 'x';
-    }
-
-    if (calcInput) {
-        calcInput.addEventListener('input', updateCalculator);
-    }
-});
+};
